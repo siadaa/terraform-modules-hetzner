@@ -1,0 +1,193 @@
+name: Create hcloud server
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Server name (lowercase letters, digits, hyphens)
+        required: true
+        type: string
+      server_type:
+        description: Server type
+        required: true
+        type: choice
+        options: [cx22, cx32]
+        default: cx22
+      location:
+        description: Location
+        required: true
+        type: choice
+        options: [nbg1, fsn1, hel1]
+        default: nbg1
+      image:
+        description: OS image (Debian/Ubuntu only)
+        required: true
+        type: choice
+        options: [ubuntu-24.04, ubuntu-22.04, debian-12]
+        default: ubuntu-24.04
+      ssh_key_ids:
+        description: Comma-separated hcloud SSH key IDs
+        required: true
+        type: string
+      ssh_allowed_cidrs:
+        description: Comma-separated CIDRs allowed to SSH (no 0.0.0.0/0)
+        required: true
+        type: string
+      admin_user:
+        description: Admin (sudo) username
+        required: true
+        type: string
+        default: admin
+      firewall_rules:
+        description: 'Extra inbound rules as JSON, e.g. [{"protocol":"tcp","port":"443","source_ips":["0.0.0.0/0","::/0"]}]'
+        required: false
+        type: string
+        default: "[]"
+      ipv4_enabled:
+        description: Public IPv4
+        type: boolean
+        default: true
+      ipv6_enabled:
+        description: Public IPv6
+        type: boolean
+        default: true
+      network_id:
+        description: Private network ID (optional)
+        required: false
+        type: string
+      private_ip:
+        description: Fixed private IP (optional, needs network_id)
+        required: false
+        type: string
+      backups:
+        description: Hetzner backups (+20% cost)
+        type: boolean
+        default: false
+      protection:
+        description: Delete/rebuild protection
+        type: boolean
+        default: true
+      labels:
+        description: 'Labels as JSON, e.g. {"env":"prod"}'
+        required: false
+        type: string
+        default: "{}"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hcloud-server-${{ inputs.name }}
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/hcloud-server
+    env:
+      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_SECRET_KEY }}
+      # Inputs go through env, never straight into scripts, to avoid shell injection.
+      NAME: ${{ inputs.name }}
+      SERVER_TYPE: ${{ inputs.server_type }}
+      LOCATION: ${{ inputs.location }}
+      IMAGE: ${{ inputs.image }}
+      SSH_KEY_IDS: ${{ inputs.ssh_key_ids }}
+      SSH_ALLOWED_CIDRS: ${{ inputs.ssh_allowed_cidrs }}
+      ADMIN_USER: ${{ inputs.admin_user }}
+      FIREWALL_RULES: ${{ inputs.firewall_rules }}
+      IPV4_ENABLED: ${{ inputs.ipv4_enabled }}
+      IPV6_ENABLED: ${{ inputs.ipv6_enabled }}
+      NETWORK_ID: ${{ inputs.network_id }}
+      PRIVATE_IP: ${{ inputs.private_ip }}
+      BACKUPS: ${{ inputs.backups }}
+      PROTECTION: ${{ inputs.protection }}
+      LABELS: ${{ inputs.labels }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Validate inputs
+        run: |
+          [[ "$NAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "::error::Invalid server name: $NAME"; exit 1; }
+          [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error::Invalid admin_user: $ADMIN_USER"; exit 1; }
+          [[ -z "$NETWORK_ID" || "$NETWORK_ID" =~ ^[0-9]+$ ]] || { echo "::error::network_id must be numeric"; exit 1; }
+          [[ -z "$PRIVATE_IP" || -n "$NETWORK_ID" ]] || { echo "::error::private_ip needs network_id"; exit 1; }
+          jq -e 'type == "array"' <<<"$FIREWALL_RULES" >/dev/null || { echo "::error::firewall_rules must be a JSON array"; exit 1; }
+          jq -e 'type == "object"' <<<"$LABELS" >/dev/null || { echo "::error::labels must be a JSON object"; exit 1; }
+
+      - name: Check server name is free
+        run: |
+          api() {
+            curl -fsS -H "Authorization: Bearer $HCLOUD_TOKEN" "https://api.hetzner.cloud/v1/$1?name=$NAME"
+          }
+          # The module names the firewall after the server, so both must be free.
+          servers=$(api servers | jq '.servers | length')
+          firewalls=$(api firewalls | jq '.firewalls | length')
+          if [ "$servers" -gt 0 ]; then
+            echo "::error::A server named '$NAME' already exists in this project."
+            exit 1
+          fi
+          if [ "$firewalls" -gt 0 ]; then
+            echo "::error::A firewall named '$NAME' already exists in this project."
+            exit 1
+          fi
+          echo "'$NAME' is free."
+
+      - name: Write terraform.tfvars.json
+        run: |
+          jq -n '
+            def csv: split(",") | map(gsub("\\s"; "")) | map(select(length > 0));
+            {
+              name:              env.NAME,
+              server_type:       env.SERVER_TYPE,
+              location:          env.LOCATION,
+              image:             env.IMAGE,
+              ssh_key_ids:       (env.SSH_KEY_IDS | csv),
+              ssh_allowed_cidrs: (env.SSH_ALLOWED_CIDRS | csv),
+              admin_user:        env.ADMIN_USER,
+              firewall_rules:    (env.FIREWALL_RULES | fromjson),
+              ipv4_enabled:      (env.IPV4_ENABLED == "true"),
+              ipv6_enabled:      (env.IPV6_ENABLED == "true"),
+              network_id:        (if env.NETWORK_ID == "" then null else (env.NETWORK_ID | tonumber) end),
+              private_ip:        (if env.PRIVATE_IP == "" then null else env.PRIVATE_IP end),
+              backups:           (env.BACKUPS == "true"),
+              protection:        (env.PROTECTION == "true"),
+              labels:            (env.LABELS | fromjson)
+            }' > terraform.tfvars.json
+          cat terraform.tfvars.json
+
+      - name: Terraform init
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_ENDPOINT: ${{ vars.TF_STATE_ENDPOINT }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="endpoints={s3=\"${TF_STATE_ENDPOINT}\"}" \
+            -backend-config="key=hcloud-server/${NAME}.tfstate"
+
+      - name: Terraform plan
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Terraform apply
+        run: terraform apply -input=false tfplan
+
+      - name: Summary
+        run: |
+          {
+            echo "### Server \`$NAME\` created"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| ID | $(terraform output -raw server_id) |"
+            echo "| IPv4 | $(terraform output -raw ipv4_address) |"
+            echo "| IPv6 | $(terraform output -raw ipv6_address) |"
+            echo "| Login | \`ssh $ADMIN_USER@<ip>\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
